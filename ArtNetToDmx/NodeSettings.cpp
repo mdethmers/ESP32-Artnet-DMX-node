@@ -18,8 +18,12 @@ struct StoredSettings {
   char staticIP[16];
   char subnet[16];
   char gateway[16];
+  // Preserve the complete v1 prefix, including its trailing alignment byte.
+  uint16_t universeB;
+  uint16_t universeC;
 };
 
+static_assert(offsetof(StoredSettings, universeB) == 190, "Keep v1 settings readable");
 constexpr char SettingsNamespace[] = "artnet-dmx";
 constexpr char SettingsKey[] = "settings";
 }
@@ -31,11 +35,11 @@ void loadSettings() {
   if (!preferences.begin(SettingsNamespace, true)) return;
 
   StoredSettings stored = {};
-  if (preferences.getBytesLength(SettingsKey) != sizeof(stored) ||
-      preferences.getBytes(SettingsKey, &stored, sizeof(stored)) != sizeof(stored) ||
-      stored.version != 1) {
-    return;
-  }
+  const size_t length = preferences.getBytesLength(SettingsKey);
+  const bool legacy = length == offsetof(StoredSettings, universeB);
+  if ((!legacy && length != sizeof(stored)) ||
+      preferences.getBytes(SettingsKey, &stored, length) != length ||
+      stored.version != (legacy ? 1 : 2)) return;
 
   settings.networkMode = stored.networkMode <= InfoMode ? stored.networkMode : uint8_t(EthernetMode);
   settings.protocolMode = stored.protocolMode <= 2 ? stored.protocolMode : 0;
@@ -43,8 +47,10 @@ void loadSettings() {
   settings.lossMode = stored.lossMode <= 1 ? stored.lossMode : 0;
   settings.useStaticIP = stored.useStaticIP;
   settings.screenRotation = stored.screenRotation;
-  if (stored.universe <= (settings.protocolMode == 1 ? 63998 : 32767)) {
-    settings.universe = stored.universe;
+  const DmxPatch patch = {stored.universe, stored.universeB, stored.universeC};
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    const auto value = patch[legacy ? 0 : i];
+    if (value <= (settings.protocolMode == 1 ? 63998 : 32767)) settings.universes[i] = value;
   }
   if (stored.nodeName[0]) settings.nodeName = stored.nodeName;
   settings.ssid = stored.ssid;
@@ -59,20 +65,24 @@ bool saveSettings(const NodeSettings &next) {
       next.ssid.length() > 32 || next.password.length() > 64 ||
       next.staticIP.length() > 15 || next.subnet.length() > 15 ||
       next.gateway.length() > 15 || next.networkMode > InfoMode ||
-      next.protocolMode > 2 || next.mergeMode > 1 || next.lossMode > 1 ||
-      next.universe > (next.protocolMode == 1 ? 63998 : 32767)) {
+      next.protocolMode > 2 || next.mergeMode > 1 || next.lossMode > 1) {
     return false;
   }
 
   StoredSettings stored = {};
-  stored.version = 1;
+  for (auto value : next.universes) {
+    if (value > (next.protocolMode == 1 ? 63998 : 32767)) return false;
+  }
+  stored.version = 2;
   stored.networkMode = next.networkMode;
   stored.protocolMode = next.protocolMode;
   stored.mergeMode = next.mergeMode;
   stored.lossMode = next.lossMode;
   stored.useStaticIP = next.useStaticIP;
   stored.screenRotation = next.screenRotation;
-  stored.universe = next.universe;
+  stored.universe = next.universes[0];
+  stored.universeB = next.universes[1];
+  stored.universeC = next.universes[2];
   next.nodeName.toCharArray(stored.nodeName, sizeof(stored.nodeName));
   next.ssid.toCharArray(stored.ssid, sizeof(stored.ssid));
   next.password.toCharArray(stored.password, sizeof(stored.password));

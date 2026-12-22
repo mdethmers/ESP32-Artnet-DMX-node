@@ -1,10 +1,10 @@
 # ESP32 Art-Net to DMX node
 
-This firmware adapts the [original ESP32 pixel controller](https://github.com/mdethmers/ESP32-Artnet-Node-receiver) to DMX512 output A on the three-port ESP32 board. It retains the W5500 and Wi-Fi settings, OLED and BOOT menu, status pixel, Art-Net discovery, and browser-based firmware updates.
+This firmware adapts the [original ESP32 pixel controller](https://github.com/mdethmers/ESP32-Artnet-Node-receiver) to three independent DMX512 outputs on the three-port ESP32 board. It retains the W5500 and Wi-Fi settings, OLED and BOOT menu, status pixel, Art-Net discovery, and browser-based firmware updates.
 
 ## Wiring
 
-Pin assignments follow the 2026-12-22 ESP32-DEVKITC-32D schematic. UART2 transmits on port A. The firmware holds DE low on B and C and leaves all RX pins unused.
+Pin assignments follow the 2026-12-22 ESP32-DEVKITC-32D schematic. Ports A, B and C use UART2, UART1 and UART0 respectively. All RX pins are unused. Port C takes over UART0, so application serial logging is disabled. USB flashing remains available after reset.
 
 | CA-IS3092VW port | TX | RX | DE |
 | --- | --- | --- | --- |
@@ -35,16 +35,16 @@ For Arduino IDE, open `ArtNetToDmx/ArtNetToDmx.ino` and select **ESP32 Dev Modul
 ## Set up the node
 
 1. Connect Ethernet and open the address shown on the OLED. To configure without Ethernet, use the BOOT button to select AP mode, join the node’s Wi-Fi network, then open `192.168.4.1`.
-2. Set the link, input protocol, and universe. Use **Save & restart** to apply those settings. The universe map shows the network address matched to the physical DMX port.
+2. Set the link and input protocol, then enter a universe for each of **DMX A**, **DMX B** and **DMX C**. Use **Save & restart**. For Art-Net, enter **0 / 1 / 2** for independent outputs, **0 / 0 / 2** to mirror A and B, or **0 / 0 / 0** to mirror all three. Upgrading from a single-output version assigns the previous universe to all three ports.
 3. Choose **HTP** or **LTP** in **Hardware and output**. Merge mode, loss behavior, and OLED rotation take effect live and are saved immediately.
 
-A short BOOT press cycles **Ethernet → Wi-Fi → AP → Firmware Info → Ethernet**. In Ethernet mode, hold BOOT for over one second and release to toggle DHCP and fixed IP. The OLED shows the node name, IP, universe, protocol, and merge mode. The status pixel is yellow at startup, blinking red while waiting for a link, green when ready, green with short amber flashes during data activity, and blue in AP mode.
+A short BOOT press cycles **Ethernet → Wi-Fi → AP → Firmware Info → Ethernet**. In Ethernet mode, hold BOOT for over one second and release to toggle DHCP and fixed IP. The OLED shows the node name, IP, protocol and merge mode, cycling through the three port assignments. The status pixel is yellow at startup, blinking red while waiting for a link, green when ready, green with short amber flashes during data activity, and blue in AP mode.
 
 ## Merge and output
 
 - **HTP** takes the highest eligible value per channel. **LTP** takes the value from the eligible source that most recently changed that channel. An unchanged frame refreshes the source timeout and preserves channel ownership.
 - Art-Net uses a zero-based Port-Address. sACN uses a one-based universe. In **Both** mode, Art-Net U0 pairs with sACN U1, U1 pairs with U2, and so on.
-- The node tracks two Art-Net sources by IP and Physical and up to eight sACN sources by CID. sACN uses the packet’s universe priority. In **Both** mode, Art-Net sources have priority 100. The selected merge rule applies among sources at the highest active priority.
+- Each distinct universe tracks two Art-Net sources by IP and Physical and up to eight sACN sources by CID. sACN uses the packet’s universe priority. In **Both** mode, Art-Net sources have priority 100. The selected merge rule applies among sources at the highest active priority.
 - The node checks the W5500 physical link about five times a second. A link drop clears active sources and applies the selected loss mode on the next DMX frame, even if the node still has an IP address.
 - When the link stays up, Art-Net sources expire from the merge after 10 seconds and sACN sources after 2.5 seconds. **Blackout** also sends zeros if every source goes quiet for 5 seconds for Art-Net or 2.5 seconds for sACN. **Hold last look** keeps the last output when all sources are gone. Startup output is zero.
-- UART2 sends a zero start code and 512 slots at 250 kbaud, 8N2, targeting 40 frames per second. Art-Net and sACN level packets feed this single output directly. Per-address sACN priority, network frame synchronization, and RDM are outside this firmware’s scope.
+- Each UART sends a zero start code and 512 slots at 250 kbaud, 8N2, targeting 40 frames per second. Ports assigned to the same universe share one merged frame and loss timer. Per-address sACN priority, network frame synchronization, and RDM are outside this firmware’s scope.

@@ -1,45 +1,40 @@
 #include "DmxOutput.h"
 
 #include <Arduino.h>
-#include <driver/gpio.h>
 #include <driver/uart.h>
+#include <esp_log.h>
 
 namespace {
-constexpr uart_port_t Port = UART_NUM_2;
-constexpr uint32_t BreakUs = 120;
-constexpr uint32_t MarkAfterBreakUs = 16;
+struct Output {
+  uart_port_t uart;
+  int tx;
+  int de;
+};
+constexpr Output outputs[DmxPortCount] = {
+  {UART_NUM_2, 17, 16}, {UART_NUM_1, 26, 33}, {UART_NUM_0, 13, 14}
+};
+DmxFrame frames[DmxPortCount] = {};
+DmxRenderer renderFrame;
 constexpr TickType_t RefreshTicks = pdMS_TO_TICKS(25);
-constexpr TickType_t TxTimeout = pdMS_TO_TICKS(40);
-
-bool (*renderFrame)(uint8_t *, uint32_t) = nullptr;
 
 void transmit(void *) {
-  uint8_t frame[DmxSlotCount + 1] = {};
   TickType_t lastWake = xTaskGetTickCount();
-  bool blackoutTransmitted = false;
-  bool txError = false;
   for (;;) {
-    bool blackout = false;
-    bool sent = false;
-    if (uart_wait_tx_done(Port, TxTimeout) == ESP_OK) {
-      blackout = renderFrame(frame + 1, millis());
-      // Invert the idle TX line for BREAK, then restore the idle mark before the start code.
-      uart_set_line_inverse(Port, UART_SIGNAL_TXD_INV);
-      delayMicroseconds(BreakUs);
-      uart_set_line_inverse(Port, UART_SIGNAL_INV_DISABLE);
-      delayMicroseconds(MarkAfterBreakUs);
-      sent = uart_write_bytes(Port, frame, sizeof(frame)) == int(sizeof(frame)) &&
-             uart_wait_tx_done(Port, TxTimeout) == ESP_OK;
+    renderFrame(frames);
+    bool ready = true;
+    for (auto &out : outputs) {
+      if (uart_wait_tx_done(out.uart, pdMS_TO_TICKS(40)) != ESP_OK) ready = false;
     }
-
-    if (!sent && !txError) Serial.println("DMX UART did not complete a frame");
-    txError = !sent;
-    if (sent && blackout != blackoutTransmitted) {
-      Serial.println(blackout ? "DMX blackout transmitted: 512 zero slots"
-                              : "DMX output resumed: network data received or hold selected");
-      blackoutTransmitted = blackout;
+    if (ready) {
+      for (auto &out : outputs) uart_set_line_inverse(out.uart, UART_SIGNAL_TXD_INV);
+      delayMicroseconds(120); // BREAK
+      for (auto &out : outputs) uart_set_line_inverse(out.uart, UART_SIGNAL_INV_DISABLE);
+      delayMicroseconds(16); // Mark after break
+      // Each driver queues the whole frame so all three UARTs transmit concurrently.
+      for (size_t i = 0; i < DmxPortCount; ++i) {
+        uart_write_bytes(outputs[i].uart, frames[i], sizeof(DmxFrame));
+      }
     }
-    // If transmission was interrupted for longer than one period, resume at the next period.
     const TickType_t now = xTaskGetTickCount();
     if (now - lastWake >= RefreshTicks) lastWake = now;
     vTaskDelayUntil(&lastWake, RefreshTicks);
@@ -47,12 +42,17 @@ void transmit(void *) {
 }
 }
 
-bool beginDmxOutput(bool (*render)(uint8_t *, uint32_t)) {
+void disableDmxOutputs() {
+  for (auto &out : outputs) {
+    pinMode(out.de, OUTPUT);
+    digitalWrite(out.de, LOW);
+  }
+}
+
+bool beginDmxOutput(DmxRenderer render) {
   if (!render || renderFrame) return false;
-
-  gpio_set_level(gpio_num_t(DmxDirectionPin), 0);
-  gpio_set_direction(gpio_num_t(DmxDirectionPin), GPIO_MODE_OUTPUT);
-
+  // UART0 is port C. Console messages would corrupt its DMX frames.
+  esp_log_level_set("*", ESP_LOG_NONE);
   uart_config_t config = {};
   config.baud_rate = 250000;
   config.data_bits = UART_DATA_8_BITS;
@@ -60,24 +60,23 @@ bool beginDmxOutput(bool (*render)(uint8_t *, uint32_t)) {
   config.stop_bits = UART_STOP_BITS_2;
   config.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
   config.source_clk = UART_SCLK_APB;
-  if (uart_param_config(Port, &config) != ESP_OK ||
-      // With no TX ring buffer, a successful write puts every byte into the UART.
-      uart_driver_install(Port, 256, 0, 0, nullptr, 0) != ESP_OK) {
-    return false;
+  size_t installed = 0;
+  for (auto &out : outputs) {
+    if (uart_param_config(out.uart, &config) != ESP_OK ||
+        uart_driver_install(out.uart, 256, 1024, 0, nullptr, 0) != ESP_OK) break;
+    ++installed;
+    if (uart_set_pin(out.uart, out.tx, UART_PIN_NO_CHANGE,
+                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) goto failed;
   }
-  if (uart_set_pin(Port, DmxDataPin, UART_PIN_NO_CHANGE,
-                   UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
-    uart_driver_delete(Port);
-    return false;
+  if (installed == DmxPortCount) {
+    renderFrame = render;
+    for (auto &out : outputs) digitalWrite(out.de, HIGH);
+    if (xTaskCreatePinnedToCore(transmit, "dmx-out", 4096, nullptr, 3, nullptr, 1) == pdPASS)
+      return true;
   }
-
-  renderFrame = render;
-  gpio_set_level(gpio_num_t(DmxDirectionPin), 1);
-  if (xTaskCreatePinnedToCore(transmit, "dmx-out", 3072, nullptr, 3, nullptr, 1) != pdPASS) {
-    gpio_set_level(gpio_num_t(DmxDirectionPin), 0);
-    uart_driver_delete(Port);
-    renderFrame = nullptr;
-    return false;
-  }
-  return true;
+failed:
+  disableDmxOutputs();
+  while (installed) uart_driver_delete(outputs[--installed].uart);
+  renderFrame = nullptr;
+  return false;
 }

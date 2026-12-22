@@ -12,7 +12,7 @@ extern WebServer server;
 
 namespace {
 constexpr char HtmlType[] = "text/html; charset=utf-8";
-constexpr char AssetVersion[] = "dmx1";
+constexpr char AssetVersion[] = FIRMWARE_VERSION;
 bool webRestartPending = false;
 bool updateOk = false;
 bool updateStarted = false;
@@ -201,16 +201,25 @@ void handleRoot() {
   radio(html, "protocol", 1, sacn, "sACN");
   radio(html, "protocol", 2, settings.protocolMode == 2, "Both");
   html += F("</div></div>");
-  rowStart(html, "Universe", "universe");
-  html += F("<input type='number' name='universe' id='universe' required min='");
-  html += sacn ? "1' max='63999" : "0' max='32767";
-  html += F("' value='");
-  html += String(settings.universe + (sacn ? 1 : 0));
-  html += F("'></div><div class='patch'><p class='patchhead'>Universe map</p>"
-            "<div class='grp'><b>DMX output</b><div class='cells'><span id='patch' class='u'>");
-  html += sacn ? "sACN U" : "Art-Net U";
-  html += String(settings.universe + (sacn ? 1 : 0));
-  html += F("</span></div></div><p class='tally'>1 output / 512 channels</p></div></section>"
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    const String port = String(char('A' + i));
+    const String id = "universe" + port;
+    rowStart(html, ("DMX " + port + " universe").c_str(), id.c_str());
+    html += "<input type='number' name='" + id + "' id='" + id + "' required min='";
+    html += sacn ? "1' max='63999" : "0' max='32767";
+    html += F("' value='");
+    html += String(settings.universes[i] + (sacn ? 1 : 0));
+    html += F("'></div>");
+  }
+  html += F("<div class='patch'><p class='patchhead'>Universe map</p>");
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    const String port = String(char('A' + i));
+    html += "<div class='grp'><b>DMX " + port + "</b><div class='cells'><span id='patch" + port + "' class='u'>";
+    html += sacn ? "sACN U" : "Art-Net U";
+    html += String(settings.universes[i] + (sacn ? 1 : 0));
+    html += F("</span></div></div>");
+  }
+  html += F("<p class='tally'>3 outputs / 512 channels each. Repeat a universe to mirror it.</p></div></section>"
             "<div id='save' class='dock'><span class='note'>Apply network and patch changes.</span>"
             "<button class='btn go' type='submit'>Save &amp; restart</button></div></form>"
             "<section class='panel'><div class='legend'>Hardware and output "
@@ -228,7 +237,7 @@ void handleRoot() {
   html += F("<div class='seg' role='group' aria-label='On loss of signal'>");
   radio(html, "loss", 0, settings.lossMode == 0, "Hold last look", true);
   radio(html, "loss", 1, settings.lossMode == 1, "Blackout", true);
-  html += F("</div></div><p class='foot'>DMX A TX GPIO17 / DE GPIO16</p></section>"
+  html += F("</div></div><p class='foot'>TX / DE (GPIO) &middot; A 17/16 &middot; B 26/33 &middot; C 13/14</p></section>"
             "<div class='pagefoot'><a class='btn link' href='/update'>Firmware update</a>"
             "<span>Built " FIRMWARE_BUILD_DATE "</span></div>");
   pageEnd(html);
@@ -257,8 +266,7 @@ void handleConfig() {
   NodeSettings next = settings;
   unsigned network, protocol, universe;
   if (!numberArg("network", 0, settings.networkMode == AccessPointMode ? 2 : 1, network) ||
-      !numberArg("protocol", 0, 2, protocol) ||
-      !numberArg("universe", protocol == 1 ? 1 : 0, protocol == 1 ? 63999 : 32767, universe)) {
+      !numberArg("protocol", 0, 2, protocol)) {
     messagePage(400, "Settings rejected", "Choose a valid link, protocol and universe.");
     return;
   }
@@ -267,7 +275,14 @@ void handleConfig() {
   next.nodeName.trim();
   next.networkMode = network;
   next.protocolMode = protocol;
-  next.universe = universe - (protocol == 1 ? 1 : 0);
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    const String id = String("universe") + char('A' + i);
+    if (!numberArg(id.c_str(), protocol == 1 ? 1 : 0, protocol == 1 ? 63999 : 32767, universe)) {
+      messagePage(400, "Settings rejected", "Enter a valid universe for every DMX output.");
+      return;
+    }
+    next.universes[i] = universe - (protocol == 1 ? 1 : 0);
+  }
   if (network == WiFiMode) {
     next.ssid = server.arg("ssid");
     if (server.hasArg("clearPassword")) next.password = "";

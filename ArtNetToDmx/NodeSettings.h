@@ -1,8 +1,9 @@
 #pragma once
 
 #include <Arduino.h>
+#include "DmxOutput.h"
 
-#define FIRMWARE_VERSION "1.0.3"
+#define FIRMWARE_VERSION "1.1.0"
 #define FIRMWARE_BUILD_DATE __DATE__
 
 enum NetworkMode : uint8_t { EthernetMode, WiFiMode, AccessPointMode, InfoMode };
@@ -18,7 +19,7 @@ struct NodeSettings {
   bool screenRotation = false;
   uint8_t networkMode = EthernetMode;
   uint8_t protocolMode = 0;
-  uint16_t universe = 0;
+  DmxPatch universes = {};
   uint8_t mergeMode = 0;
   uint8_t lossMode = 0;
 };

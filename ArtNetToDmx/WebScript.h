@@ -24,7 +24,6 @@ paintTheme();
 
 const form = $('settings');
 if (form) {
-  const universe = $('universe');
   const selection = name => form.elements.namedItem(name).value;
   const snapshot = () => new URLSearchParams(new FormData(form)).toString();
   let previousProtocol = Number(selection('protocol'));
@@ -32,21 +31,24 @@ if (form) {
 
   function syncForm() {
     const protocol = Number(selection('protocol'));
-    if (universe.value && protocol !== previousProtocol) {
-      const translated = Number(universe.value) - Number(previousProtocol === 1) +
-                         Number(protocol === 1);
-      universe.value = String(Math.max(protocol === 1 ? 1 : 0,
-                                        Math.min(protocol === 1 ? 63999 : 32767, translated)));
+    for (const port of 'ABC') {
+      const universe = $('universe' + port);
+      if (universe.value && protocol !== previousProtocol) {
+        const translated = Number(universe.value) - Number(previousProtocol === 1) +
+                           Number(protocol === 1);
+        universe.value = String(Math.max(protocol === 1 ? 1 : 0,
+                                          Math.min(protocol === 1 ? 63999 : 32767, translated)));
+      }
+      universe.min = protocol === 1 ? 1 : 0;
+      universe.max = protocol === 1 ? 63999 : 32767;
+      const input = universe.validity.valid ? universe.value : '—';
+      $('patch' + port).textContent = protocol === 2
+        ? `Art-Net U${input} / sACN U${input === '—' ? input : Number(input) + 1}`
+        : `${protocol === 1 ? 'sACN' : 'Art-Net'} U${input}`;
     }
     previousProtocol = protocol;
-    universe.min = protocol === 1 ? 1 : 0;
-    universe.max = protocol === 1 ? 63999 : 32767;
     $('wifi').hidden = selection('network') !== '1';
     $('fixed').hidden = !$('static').checked;
-    const input = universe.validity.valid ? universe.value : '—';
-    $('patch').textContent = protocol === 2
-      ? `Art-Net U${input} / sACN U${input === '—' ? input : Number(input) + 1}`
-      : `${protocol === 1 ? 'sACN' : 'Art-Net'} U${input}`;
     $('save').hidden = snapshot() === initial;
   }
   form.addEventListener('input', syncForm);

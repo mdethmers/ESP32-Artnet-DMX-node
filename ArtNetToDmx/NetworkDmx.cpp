@@ -1,6 +1,7 @@
 #include "NetworkDmx.h"
 
 #include "DmxMerger.h"
+#include <new>
 #include <artnetESP32V2.h>
 #include <lwip/igmp.h>
 #include <lwip/pbuf.h>
@@ -18,7 +19,17 @@ constexpr uint8_t AcnId[] = {'A', 'S', 'C', '-', 'E', '1', '.', '1', '7', 0, 0, 
 constexpr size_t MaxNodes = 32;
 constexpr uint32_t NodeExpiryMs = 15000;
 
-DmxMerger merger;
+DmxMerger *mergers[DmxPortCount] = {};
+DmxPatch patch = {};
+
+// Equal addresses share one merger, multicast subscription and rendered frame.
+size_t route(uint16_t universe) {
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    if (patch[i] == universe) return i;
+  }
+  return DmxPortCount;
+}
+
 portMUX_TYPE mergeMux = portMUX_INITIALIZER_UNLOCKED;
 bool networkLinkUp = false;
 DiscoveredNode discovered[MaxNodes] = {};
@@ -59,7 +70,7 @@ void recordNode(const uint8_t *packet, const ip_addr_t *address, uint32_t now) {
 // on that PCB so IPv4/Physical and CID remain available for merging.
 class NetworkReceiver : public artnetESP32V2 {
  public:
-  bool begin(IPAddress ip, const char *name, uint8_t protocol, uint16_t requestedUniverse,
+  bool begin(IPAddress ip, const char *name, uint8_t protocol,
              bool dhcp);
   void end();
 
@@ -77,13 +88,12 @@ class NetworkReceiver : public artnetESP32V2 {
                           const ip_addr_t *address, uint16_t port);
   void handleArtNet(const uint8_t *data, size_t size, const ip_addr_t *address);
   void handleSacn(const uint8_t *data, size_t size);
-  void replyToPoll(const ip_addr_t *destination, uint32_t now);
+  void replyToPoll(const ip_addr_t *destination, uint32_t now, size_t port);
 
   char nodeName[33] = {};
-  uint16_t universe = 0;
   ip4_addr_t localAddress = {};
-  ip4_addr_t multicast = {};
-  bool multicastJoined = false;
+  ip4_addr_t multicast[DmxPortCount] = {};
+  bool joined[DmxPortCount] = {};
   bool dhcpActive = false;
   uint8_t receiveBuffer[126 + DmxSlotCount];
 };
@@ -91,22 +101,17 @@ class NetworkReceiver : public artnetESP32V2 {
 NetworkReceiver receiver;
 
 bool NetworkReceiver::begin(IPAddress ip, const char *name, uint8_t protocol,
-                            uint16_t requestedUniverse, bool dhcp) {
+                            bool dhcp) {
   strlcpy(nodeName, name, sizeof(nodeName));
   protocolMode = protocol;
-  universe = requestedUniverse;
   dhcpActive = dhcp;
   localAddress.addr = uint32_t(ip);
-  const uint16_t sacnUniverse = universe + 1;
-  IP4_ADDR(&multicast, 239, 255, sacnUniverse >> 8, sacnUniverse & 0xFF);
   Operation operation = {{}, this};
   if (tcpip_api_call(openSockets, &operation.call) != ERR_OK) {
     end();
     return false;
   }
-  if (protocolMode != ArtNetOnly && !multicastJoined) {
-    Serial.println("sACN multicast join failed; listening for unicast");
-  }
+
   return true;
 }
 
@@ -132,15 +137,20 @@ err_t NetworkReceiver::openSockets(tcpip_api_call_data *call) {
   const err_t sacnResult = udp_bind(self._sacn_pcb, IP_ADDR_ANY, SacnPort);
   if (sacnResult != ERR_OK) return sacnResult;
   udp_recv(self._sacn_pcb, receiveSacn, &self);
-  self.multicastJoined = igmp_joingroup(&self.localAddress, &self.multicast) == ERR_OK;
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    if (route(patch[i]) != i) continue;
+    const uint16_t u = patch[i] + 1;
+    IP4_ADDR(&self.multicast[i], 239, 255, u >> 8, u & 0xFF);
+    self.joined[i] = igmp_joingroup(&self.localAddress, &self.multicast[i]) == ERR_OK;
+  }
   return ERR_OK;
 }
 
 err_t NetworkReceiver::closeSockets(tcpip_api_call_data *call) {
   auto &self = *reinterpret_cast<Operation *>(call)->receiver;
-  if (self.multicastJoined) {
-    igmp_leavegroup(&self.localAddress, &self.multicast);
-    self.multicastJoined = false;
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    if (self.joined[i]) igmp_leavegroup(&self.localAddress, &self.multicast[i]);
+    self.joined[i] = false;
   }
   if (self._pcb) {
     udp_remove(self._pcb);
@@ -153,7 +163,7 @@ err_t NetworkReceiver::closeSockets(tcpip_api_call_data *call) {
   // Once both sockets are closed, no packet from the old connection can
   // restore a source. The next DMX frame applies the configured loss mode.
   portENTER_CRITICAL(&mergeMux);
-  merger.clearSources();
+  for (auto merger : mergers) if (merger) merger->clearSources();
   portEXIT_CRITICAL(&mergeMux);
   return ERR_OK;
 }
@@ -191,18 +201,19 @@ void NetworkReceiver::handleArtNet(const uint8_t *data, size_t size,
   if (size < 14 || readBE16(data + 10) < 14) return;
   if (opcode == 0x2000) {
     if (protocolMode == SacnOnly) return;
-    if ((data[12] & 0x20) &&
-        (size < 18 || universe > readBE16(data + 14) || universe < readBE16(data + 16))) {
-      return;
+    for (size_t i = 0; i < DmxPortCount; ++i) {
+      if ((data[12] & 0x20) &&
+          (size < 18 || patch[i] > readBE16(data + 14) || patch[i] < readBE16(data + 16))) continue;
+      replyToPoll(address, now, i);
     }
-    replyToPoll(address, now);
     return;
   }
   if (opcode != 0x5000 || protocolMode == SacnOnly || size < 18) return;
 
   const uint16_t artUniverse = (uint16_t(data[15] & 0x7F) << 8) | data[14];
   const uint16_t count = readBE16(data + 16);
-  if (artUniverse != universe || count < 2 || count > DmxSlotCount ||
+  const auto index = route(artUniverse);
+  if (index == DmxPortCount || count < 2 || count > DmxSlotCount ||
       (count & 1) || count > size - 18) return;
 
   DmxSourceId source;
@@ -211,7 +222,7 @@ void NetworkReceiver::handleArtNet(const uint8_t *data, size_t size,
   source.bytes[4] = data[13];
   portENTER_CRITICAL(&mergeMux);
   if (networkLinkUp) {
-    merger.accept(source, data[12], ArtNetPriority, data + 18, count, millis(), false);
+    mergers[index]->accept(source, data[12], ArtNetPriority, data + 18, count, millis(), false);
   }
   portEXIT_CRITICAL(&mergeMux);
 }
@@ -222,11 +233,13 @@ void NetworkReceiver::handleSacn(const uint8_t *data, size_t size) {
       !pduLengthValid(data, size, 16) || !pduLengthValid(data, size, 38) ||
       !pduLengthValid(data, size, 115) || data[18] || data[19] || readBE16(data + 20) != 4 ||
       data[40] || data[41] || readBE16(data + 42) != 2 ||
-      readBE16(data + 113) != universe + 1 || data[108] > 200 ||
+      data[108] > 200 ||
       (data[112] & 0x80) || data[117] != 2 || data[118] != 0xA1 ||
       readBE16(data + 119) != 0 || readBE16(data + 121) != 1 || data[125] != 0) {
     return;
   }
+  const auto index = route(readBE16(data + 113) - 1);
+  if (index == DmxPortCount) return;
   const uint16_t properties = readBE16(data + 123);
   if (properties < 1 || properties > DmxSlotCount + 1 || properties != size - 125) return;
 
@@ -235,13 +248,15 @@ void NetworkReceiver::handleSacn(const uint8_t *data, size_t size) {
   memcpy(source.bytes, data + 22, sizeof(source.bytes));
   portENTER_CRITICAL(&mergeMux);
   if (networkLinkUp) {
-    merger.accept(source, data[111], data[108], data + 126,
+    mergers[index]->accept(source, data[111], data[108], data + 126,
                   properties - 1, millis(), (data[112] & 0x40) != 0);
   }
   portEXIT_CRITICAL(&mergeMux);
 }
 
-void NetworkReceiver::replyToPoll(const ip_addr_t *destination, uint32_t now) {
+void NetworkReceiver::replyToPoll(const ip_addr_t *destination, uint32_t now, size_t port) {
+  const auto universe = patch[port];
+  auto &merger = *mergers[route(universe)];
   uint8_t reply[239] = {};
   memcpy(reply, ArtNetId, sizeof(ArtNetId));
   reply[9] = 0x21;
@@ -265,7 +280,7 @@ void NetworkReceiver::replyToPoll(const ip_addr_t *destination, uint32_t now) {
   const netif *incoming = ip_current_input_netif();
   if (incoming && incoming->hwaddr_len == 6) memcpy(reply + 201, incoming->hwaddr, 6);
   memcpy(reply + 207, &localAddress.addr, 4);
-  reply[211] = 1;
+  reply[211] = port + 1; // One Art-Net binding per physical output.
   reply[212] = 0x1D | (dhcpActive ? 0x02 : 0); // sACN, 15-bit addressing, DHCP, and web UI.
   reply[213] = 0xF0; // Continuous output with RDM and RDM discovery disabled.
 
@@ -278,9 +293,26 @@ void NetworkReceiver::replyToPoll(const ip_addr_t *destination, uint32_t now) {
 }
 }
 
-bool beginNetworkDmx(IPAddress ip, const char *name, uint8_t protocol, uint16_t universe,
+// Called once before the output task and network callbacks start.
+bool prepareDmxPatch(const DmxPatch &universes) {
+  memcpy(patch, universes, sizeof(patch));
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    if (route(patch[i]) != i) continue;
+    mergers[i] = new (std::nothrow) DmxMerger;
+    if (!mergers[i]) {
+      for (auto &entry : mergers) {
+        delete entry;
+        entry = nullptr;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+bool beginNetworkDmx(IPAddress ip, const char *name, uint8_t protocol,
                      bool dhcp) {
-  return receiver.begin(ip, name, protocol, universe, dhcp);
+  return receiver.begin(ip, name, protocol, dhcp);
 }
 
 void endNetworkDmx() {
@@ -290,28 +322,35 @@ void endNetworkDmx() {
 void setDmxNetworkLink(bool up) {
   portENTER_CRITICAL(&mergeMux);
   networkLinkUp = up;
-  if (!up) merger.clearSources();
+  if (!up) {
+    for (auto merger : mergers) if (merger) merger->clearSources();
+  }
   portEXIT_CRITICAL(&mergeMux);
 }
 
 void setDmxMergeOptions(uint8_t mode, uint8_t loss) {
   portENTER_CRITICAL(&mergeMux);
-  merger.configure(mode == 1, loss == 1);
+  for (auto merger : mergers) if (merger) merger->configure(mode == 1, loss == 1);
   portEXIT_CRITICAL(&mergeMux);
 }
 
 bool dmxDataActive(uint32_t) {
   portENTER_CRITICAL(&mergeMux);
-  const bool active = merger.activity(millis());
+  bool active = false;
+  for (auto merger : mergers) if (merger) active |= merger->activity(millis());
   portEXIT_CRITICAL(&mergeMux);
   return active;
 }
 
-bool renderNetworkDmx(uint8_t *slots, uint32_t) {
+void renderNetworkDmx(DmxFrame *frames) {
   portENTER_CRITICAL(&mergeMux);
-  const bool blackout = merger.render(slots, millis());
+  const auto now = millis();
+  for (size_t i = 0; i < DmxPortCount; ++i) {
+    const auto source = route(patch[i]);
+    if (source == i) mergers[i]->render(frames[i] + 1, now);
+    else memcpy(frames[i], frames[source], sizeof(DmxFrame));
+  }
   portEXIT_CRITICAL(&mergeMux);
-  return blackout;
 }
 
 bool pollNetworkNodes() {

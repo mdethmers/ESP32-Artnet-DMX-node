@@ -129,9 +129,7 @@ input[type=range]{width:100%;height:24px;accent-color:var(--lit)}
 .grp b{display:block;padding:6px 8px;border-bottom:1px solid var(--line);
   background:var(--panel);text-align:center;color:var(--muted);
   font:600 10px/1.2 var(--f-ui);letter-spacing:.11em;text-transform:uppercase}
-/* Column count and type size are set inline from the universes-per-output
-   value: a group is always one even row, and the chips shrink their text
-   rather than clipping it when a high start universe makes the labels long. */
+.grp + .grp{margin-top:8px}
 .cells{display:grid;gap:4px;padding:8px;font:600 12.5px/1 var(--f-mono)}
 .u{min-width:0;height:30px;display:flex;align-items:center;justify-content:center;
   border-radius:4px;background:var(--lit);color:var(--lit-ink);overflow:hidden;

@@ -1,7 +1,7 @@
 #include <Arduino.h>
 
 #define DEBUG_ETHERNET_WEBSERVER_PORT Serial
-#define _ETHERNET_WEBSERVER_LOGLEVEL_ 1
+#define _ETHERNET_WEBSERVER_LOGLEVEL_ 0
 #include <WebServer_ESP32_W5500.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -100,7 +100,6 @@ void configureStaticAddress(bool wifi) {
   IPAddress ip, subnet, gateway;
   if (!settings.useStaticIP) return;
   if (!ip.fromString(settings.staticIP) || !usableAddress(ip)) {
-    Serial.println("Invalid static IP, using DHCP");
     return;
   }
   if (!subnet.fromString(settings.subnet) || !validSubnet(subnet)) {
@@ -113,7 +112,6 @@ void configureStaticAddress(bool wifi) {
   }
   staticAddressApplied = wifi ? WiFi.config(ip, gateway, subnet)
                               : ETH.config(ip, gateway, subnet);
-  if (!staticAddressApplied) Serial.println("Static address rejected, using DHCP");
 }
 
 void onDmxLinkEvent(WiFiEvent_t event) {
@@ -136,7 +134,6 @@ void startNetwork() {
       ethernetStarted = beginW5500(MISO_GPIO, MOSI_GPIO, SCK_GPIO, CS_GPIO,
                                    INT_GPIO, SPI_CLOCK_MHZ, ETH_SPI_HOST);
       if (ethernetStarted) configureStaticAddress(false);
-      else Serial.println("W5500 initialization failed");
       break;
     case WiFiMode:
       WiFi.onEvent(onDmxLinkEvent);
@@ -148,7 +145,6 @@ void startNetwork() {
     case AccessPointMode:
       WiFi.mode(WIFI_AP);
       accessPointStarted = WiFi.softAP(settings.nodeName.c_str());
-      if (!accessPointStarted) Serial.println("Access point initialization failed");
       break;
   }
 }
@@ -161,7 +157,6 @@ void updateEthernetLink(uint32_t now) {
   if (!readW5500Link(up) || up == ethernetLinkUp) return;
   ethernetLinkUp = up;
   setDmxNetworkLink(up);
-  Serial.println(up ? "W5500 physical link up" : "W5500 physical link down");
 }
 
 void updateListener(uint32_t now) {
@@ -174,14 +169,11 @@ void updateListener(uint32_t now) {
   }
   if (!listenerStarted && isNetworkReady() && int32_t(now - nextListenAttempt) >= 0) {
     listenerStarted = beginNetworkDmx(address, settings.nodeName.c_str(),
-                                      settings.protocolMode, settings.universe,
+                                      settings.protocolMode,
                                       !staticAddressApplied);
     if (listenerStarted) {
       listeningAddress = address;
-      Serial.print("DMX network listener ready at ");
-      Serial.println(address);
     } else {
-      Serial.println("DMX listener initialization failed");
       nextListenAttempt = now + 1000;
     }
   }
@@ -212,10 +204,12 @@ void updateIndicators(uint32_t now) {
     return;
   }
   const bool wifi = settings.networkMode == WiFiMode;
-  String patch;
-  if (settings.protocolMode != 1) patch = "AN:" + String(settings.universe);
+  const size_t port = (now / 2000) % DmxPortCount;
+  const auto universe = settings.universes[port];
+  String patch = String(char('A' + port)) + " ";
+  if (settings.protocolMode != 1) patch += "AN:" + String(universe);
   if (settings.protocolMode == 2) patch += ' ';
-  if (settings.protocolMode != 0) patch += "sACN:" + String(settings.universe + 1);
+  if (settings.protocolMode != 0) patch += "s:" + String(universe + 1);
   const String ipLine = String(wifi ? "WiFi: " : staticAddressApplied ? "Static " : "DHCP: ") +
                         activeIPAddress().toString();
   if (!listenerStarted || !dmxReady) {
@@ -253,8 +247,6 @@ void checkBootButton(uint32_t now) {
   if (saveSettings(next)) {
     restartPending = true;
     restartAt = now + 1000;
-  } else {
-    Serial.println("Could not save BOOT button setting");
   }
 }
 } // namespace
@@ -304,15 +296,8 @@ void scheduleRestart() {
 }
 
 void setupNode() {
-  Serial.begin(115200);
   pinMode(BootPin, INPUT_PULLUP);
-  pinMode(DmxDirectionPin, OUTPUT);
-  digitalWrite(DmxDirectionPin, LOW);
-  // Only port A transmits. Keep the other two drivers disabled.
-  pinMode(DmxBDirectionPin, OUTPUT);
-  digitalWrite(DmxBDirectionPin, LOW);
-  pinMode(DmxCDirectionPin, OUTPUT);
-  digitalWrite(DmxCDirectionPin, LOW);
+  disableDmxOutputs();
 
   pinMode(EthernetResetPin, OUTPUT);
   digitalWrite(EthernetResetPin, LOW);
@@ -328,13 +313,12 @@ void setupNode() {
   if (Wire.endTransmission() == 0) {
     oledReady = display.begin(SSD1306_SWITCHCAPVCC, OledAddress, false, false);
   }
+  const bool patchReady = settings.networkMode != InfoMode && prepareDmxPatch(settings.universes);
   applyLiveSettings();
   drawStatus("Initializing...", settings.nodeName);
-  Serial.println("Art-Net DMX firmware v" FIRMWARE_VERSION " built " FIRMWARE_BUILD_DATE);
 
   if (settings.networkMode != InfoMode) {
-    dmxReady = beginDmxOutput(renderNetworkDmx);
-    if (!dmxReady) Serial.println("DMX UART initialization failed");
+    dmxReady = patchReady && beginDmxOutput(renderNetworkDmx);
     startNetwork();
     setupWeb();
     server.begin();
@@ -349,7 +333,7 @@ void loopNode() {
   if (now - lastUpdate >= 25) {
     lastUpdate = now;
     updateEthernetLink(now);
-    updateListener(now);
+    if (dmxReady) updateListener(now);
     updateIndicators(now);
   }
   if (settings.networkMode != InfoMode) server.handleClient();
